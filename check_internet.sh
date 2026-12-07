@@ -7,6 +7,13 @@ AUTOFILL_SCRIPT="$SCRIPT_DIR/autofill_portal.py"
 TIMESTAMP="$(date '+%Y-%m-%d %H:%M:%S')"
 PORTAL_CHECK_URL="http://detectportal.firefox.com/success.txt"
 
+if [[ ! -f "$SCRIPT_DIR/credentials.txt" ]]; then
+    message="[$TIMESTAMP] ERROR: credentials.txt is missing. Create it with username= and password= entries."
+    echo "$message" >&2
+    echo "$message" >> "$LOG_FILE"
+    exit 1
+fi
+
 check_internet() {
     if command -v curl >/dev/null 2>&1; then
         local resp http_code body

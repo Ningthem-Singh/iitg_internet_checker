@@ -22,7 +22,7 @@ This directory automates checking your internet connection every 15 minutes and,
 
 ### 1. Setup & Scheduling (`click_me.sh`)
 When you run `./click_me.sh`:
-1. **Fixes permissions** on all scripts (`chmod +x`) and locks down `credentials.txt` (`chmod 600`, readable/writable only by your Linux user).
+1. **Checks for `credentials.txt` first.** If it is missing, the script prints an error and exits; create the file with `username=` and `password=` entries before running it. When present, it locks down `credentials.txt` (`chmod 600`, readable/writable only by your Linux user) and fixes script permissions (`chmod +x`).
 2. **Creates a `systemd --user` service and timer** in `~/.config/systemd/user/`:
    - `internet-checker.service` (`Type=oneshot`, `KillMode=process`) runs `check_internet.sh`. Using `KillMode=process` ensures Firefox stays open after `check_internet.sh` exits.
    - `internet-checker.timer` (`OnBootSec=1min`, `OnUnitActiveSec=15min`, `Persistent=true`) runs the check 1 minute after login/boot and every **15 minutes** afterward.

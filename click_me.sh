@@ -8,6 +8,11 @@ AUTOFILL_SCRIPT="$SCRIPT_DIR/autofill_portal.py"
 CREDENTIALS_FILE="$SCRIPT_DIR/credentials.txt"
 LOG_FILE="$SCRIPT_DIR/internet_check.log"
 
+if [[ ! -f "$CREDENTIALS_FILE" ]]; then
+    echo "Error: credentials.txt is missing. Create it with username= and password= entries before running this script." >&2
+    exit 1
+fi
+
 chmod +x "$CHECK_SCRIPT" "$SCRIPT_DIR/click_me.sh"
 if [[ -f "$STOP_SCRIPT" ]]; then
     chmod +x "$STOP_SCRIPT"
