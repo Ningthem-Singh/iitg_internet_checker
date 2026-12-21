@@ -18,5 +18,5 @@ if command -v crontab >/dev/null 2>&1; then
 fi
 
 if command -v notify-send >/dev/null 2>&1; then
-    notify-send "Internet Checker Stopped" "15-minute automatic checks have been disabled." >/dev/null 2>&1 || true
+    notify-send "Internet Checker Stopped" "Automatic headless checks have been disabled." >/dev/null 2>&1 || true
 fi

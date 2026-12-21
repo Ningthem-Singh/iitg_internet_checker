@@ -4,9 +4,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHECK_SCRIPT="$SCRIPT_DIR/check_internet.sh"
 STOP_SCRIPT="$SCRIPT_DIR/stop_checker.sh"
-AUTOFILL_SCRIPT="$SCRIPT_DIR/autofill_portal.py"
 CREDENTIALS_FILE="$SCRIPT_DIR/credentials.txt"
 LOG_FILE="$SCRIPT_DIR/internet_check.log"
+MODE_FILE="$SCRIPT_DIR/.checker_mode"
+KEEPALIVE_FILE="$SCRIPT_DIR/.keepalive_url"
 
 if [[ ! -f "$CREDENTIALS_FILE" ]]; then
     echo "Error: credentials.txt is missing. Create it with username= and password= entries before running this script." >&2
@@ -17,11 +18,132 @@ chmod +x "$CHECK_SCRIPT" "$SCRIPT_DIR/click_me.sh"
 if [[ -f "$STOP_SCRIPT" ]]; then
     chmod +x "$STOP_SCRIPT"
 fi
-if [[ -f "$AUTOFILL_SCRIPT" ]]; then
-    chmod +x "$AUTOFILL_SCRIPT"
+chmod 600 "$CREDENTIALS_FILE"
+
+CURRENT_MODE="curl"
+if [[ -f "$MODE_FILE" ]]; then
+    loaded_mode="$(awk -F= '$1 == "MODE" { gsub(/[[:space:]]/, "", $2); print tolower($2); exit }' "$MODE_FILE" 2>/dev/null || true)"
+    case "$loaded_mode" in
+        curl|firefox) CURRENT_MODE="$loaded_mode" ;;
+    esac
 fi
-if [[ -f "$CREDENTIALS_FILE" ]]; then
-    chmod 600 "$CREDENTIALS_FILE"
+
+SELECTED_MODE=""
+FORCE_TERMINAL=false
+
+for arg in "$@"; do
+    case "$arg" in
+        --firefox|-a|-A)
+            SELECTED_MODE="firefox"
+            ;;
+        --curl|-b|-B)
+            SELECTED_MODE="curl"
+            ;;
+        --terminal|-t)
+            FORCE_TERMINAL=true
+            ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: ./click_me.sh [OPTION]
+  (no args)     Show modal window to choose Case A (Firefox new tab) or Case B (curl headless)
+  --firefox     Select Case A: Firefox new tab (in existing window)
+  --curl        Select Case B: Headless curl (no Firefox, saves memory)
+  --terminal    Force terminal modal/menu instead of GUI dialog
+EOF
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg (use --help for usage)" >&2
+            exit 1
+            ;;
+    esac
+done
+
+choose_mode_gui() {
+    local sel_a="FALSE" sel_b="TRUE"
+    if [[ "$CURRENT_MODE" == "firefox" ]]; then
+        sel_a="TRUE"
+        sel_b="FALSE"
+    fi
+
+    zenity --list --radiolist \
+        --modal \
+        --title="Internet Checker — Select Mode" \
+        --text="Choose how the internet check should run when offline or keeping Agnigarh active:" \
+        --width=840 \
+        --height=340 \
+        --column="Select" \
+        --column="Case" \
+        --column="Mode" \
+        --column="Description" \
+        --hide-column=2 \
+        --print-column=2 \
+        "$sel_a" "firefox" "Case A: Firefox (New Tab)" "Uses existing Firefox tab (starts Firefox if closed)" \
+        "$sel_b" "curl" "Case B: Headless curl (Low Memory)" "Background check, login & keepalive via curl (no Firefox)"
+}
+
+choose_mode_terminal() {
+    if command -v whiptail >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
+        local on_a="OFF" on_b="ON"
+        if [[ "$CURRENT_MODE" == "firefox" ]]; then
+            on_a="ON"
+            on_b="OFF"
+        fi
+        whiptail --title "Internet Checker — Select Mode" \
+            --radiolist "Choose how the internet check should run (Space to select, Enter to confirm):" \
+            14 78 2 \
+            "firefox" "Case A: Firefox new tab in existing window" "$on_a" \
+            "curl" "Case B: Headless curl (no Firefox, saves memory)" "$on_b" \
+            3>&1 1>&2 2>&3
+        return
+    fi
+
+    echo "============================================================"
+    echo "  Internet Checker — Select Mode (Current: $CURRENT_MODE)"
+    echo "============================================================"
+    echo "  1) Case A: Firefox (New Tab) — open in a new tab of existing Firefox"
+    echo "  2) Case B: Headless curl     — no Firefox, saves memory (recommended)"
+    echo "  3) Cancel"
+    echo ""
+    local choice
+    read -r -p "Enter choice [1-3]: " choice
+    case "$choice" in
+        1|a|A) printf 'firefox\n' ;;
+        2|b|B) printf 'curl\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+if [[ -z "$SELECTED_MODE" ]]; then
+    if [[ "$FORCE_TERMINAL" == false ]] \
+        && command -v zenity >/dev/null 2>&1 \
+        && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+        SELECTED_MODE="$(choose_mode_gui || true)"
+    else
+        SELECTED_MODE="$(choose_mode_terminal || true)"
+    fi
+fi
+
+if [[ "$SELECTED_MODE" != "firefox" && "$SELECTED_MODE" != "curl" ]]; then
+    echo "Cancelled. No changes made."
+    exit 0
+fi
+
+umask 077
+printf 'MODE=%s\n' "$SELECTED_MODE" > "$MODE_FILE"
+chmod 600 "$MODE_FILE"
+
+if [[ "$SELECTED_MODE" == "firefox" ]]; then
+    rm -f "$KEEPALIVE_FILE"
+    TIMER_SEC="15min"
+    TIMER_ACCURACY="1min"
+    CRON_EXPR="*/15 * * * *"
+    MODE_LABEL="Case A: Firefox (New Tab in existing window)"
+else
+    TIMER_SEC="150s"
+    TIMER_ACCURACY="5s"
+    CRON_EXPR="*/3 * * * *"
+    MODE_LABEL="Case B: Headless curl (No Firefox / Memory Saver)"
 fi
 
 setup_systemd_timer() {
@@ -30,7 +152,7 @@ setup_systemd_timer() {
 
     cat > "$systemd_user_dir/internet-checker.service" <<EOF
 [Unit]
-Description=Check internet connectivity
+Description=Check internet connectivity ($MODE_LABEL)
 After=network-online.target
 
 [Service]
@@ -41,12 +163,12 @@ EOF
 
     cat > "$systemd_user_dir/internet-checker.timer" <<EOF
 [Unit]
-Description=Run internet connectivity check every 15 minutes
+Description=Run internet connectivity check ($MODE_LABEL)
 
 [Timer]
 OnBootSec=1min
-OnUnitActiveSec=15min
-AccuracySec=1min
+OnUnitActiveSec=$TIMER_SEC
+AccuracySec=$TIMER_ACCURACY
 Persistent=true
 
 [Install]
@@ -57,25 +179,36 @@ EOF
     systemctl --user enable --now internet-checker.timer
     systemctl --user start internet-checker.service
 
-    echo "Systemd user timer enabled and started (every 15 minutes)."
+    echo "Selected: $MODE_LABEL"
+    echo "Systemd user timer enabled and started (interval: $TIMER_SEC)."
     systemctl --user list-timers internet-checker.timer --no-pager
 }
 
 setup_cron_fallback() {
-    local cron_cmd="*/15 * * * * \"$CHECK_SCRIPT\""
+    local cron_cmd="$CRON_EXPR \"$CHECK_SCRIPT\""
     local existing_cron=""
     existing_cron="$(crontab -l 2>/dev/null || true)"
 
-    if ! grep -Fq "$CHECK_SCRIPT" <<<"$existing_cron"; then
-        {
-            printf '%s\n' "$existing_cron" | sed '/^$/d'
-            printf '%s\n' "$cron_cmd"
-        } | crontab -
-    fi
+    {
+        printf '%s\n' "$existing_cron" | grep -Fv "$CHECK_SCRIPT" | sed '/^$/d' || true
+        printf '%s\n' "$cron_cmd"
+    } | crontab -
 
     "$CHECK_SCRIPT"
-    echo "Cron job configured (every 15 minutes) and initial check completed."
+    echo "Selected: $MODE_LABEL"
+    echo "Cron job configured ($CRON_EXPR) and initial check completed."
 }
+
+if [[ "$SELECTED_MODE" == "firefox" ]] && command -v firefox >/dev/null 2>&1; then
+    if ! pgrep -u "$(id -u)" -x firefox >/dev/null 2>&1; then
+        echo "Firefox is not running; starting Firefox..."
+        nohup setsid firefox >/dev/null 2>&1 < /dev/null &
+        for _ in {1..20}; do
+            pgrep -u "$(id -u)" -x firefox >/dev/null 2>&1 && break
+            sleep 0.5
+        done
+    fi
+fi
 
 if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
     setup_systemd_timer
@@ -91,5 +224,5 @@ echo "Latest log entry:"
 tail -n 1 "$LOG_FILE"
 
 if command -v notify-send >/dev/null 2>&1; then
-    notify-send "Internet Checker Active" "Checking every 15 minutes. Log: $LOG_FILE" >/dev/null 2>&1 || true
+    notify-send "Internet Checker Active" "$MODE_LABEL (interval: $TIMER_SEC)" >/dev/null 2>&1 || true
 fi

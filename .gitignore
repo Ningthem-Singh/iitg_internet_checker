@@ -3,3 +3,5 @@
 /__pycache__/*
 /.vscode/*
 /internet_check.log
+/.keepalive_url
+/.checker_mode
