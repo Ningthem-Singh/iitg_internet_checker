@@ -261,7 +261,14 @@ login_captive_portal_curl() {
 }
 
 is_firefox_running() {
-    pgrep -u "$(id -u)" -x firefox >/dev/null 2>&1
+    local uid
+    uid="$(id -u)"
+    ps -u "$uid" -o args= 2>/dev/null | awk '
+        /firefox/ && !/-contentproc/ && !/crashhelper/ && !/click_me\.sh/ && !/check_internet\.sh/ && !/awk/ {
+            found=1; exit
+        }
+        END { exit (found ? 0 : 1) }
+    '
 }
 
 open_portal_in_existing_firefox_tab() {

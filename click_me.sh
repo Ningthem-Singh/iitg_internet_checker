@@ -59,6 +59,17 @@ EOF
     esac
 done
 
+is_firefox_running() {
+    local uid
+    uid="$(id -u)"
+    ps -u "$uid" -o args= 2>/dev/null | awk '
+        /firefox/ && !/-contentproc/ && !/crashhelper/ && !/click_me\.sh/ && !/check_internet\.sh/ && !/awk/ {
+            found=1; exit
+        }
+        END { exit (found ? 0 : 1) }
+    '
+}
+
 choose_mode_gui() {
     local sel_a="FALSE" sel_b="TRUE"
     if [[ "$CURRENT_MODE" == "firefox" ]]; then
@@ -67,7 +78,6 @@ choose_mode_gui() {
     fi
 
     zenity --list --radiolist \
-        --modal \
         --title="Internet Checker — Select Mode" \
         --text="Choose how the internet check should run when offline or keeping Agnigarh active:" \
         --width=840 \
@@ -98,15 +108,20 @@ choose_mode_terminal() {
         return
     fi
 
-    echo "============================================================"
-    echo "  Internet Checker — Select Mode (Current: $CURRENT_MODE)"
-    echo "============================================================"
-    echo "  1) Case A: Firefox (New Tab) — open in a new tab of existing Firefox"
-    echo "  2) Case B: Headless curl     — no Firefox, saves memory (recommended)"
-    echo "  3) Cancel"
-    echo ""
+    if [[ ! -t 0 ]]; then
+        return 2
+    fi
+
+    {
+        echo "============================================================"
+        echo "  Internet Checker — Select Mode (Current: $CURRENT_MODE)"
+        echo "============================================================"
+        echo "  1) Case A: Firefox (New Tab) — open in a new tab of existing Firefox"
+        echo "  2) Case B: Headless curl     — no Firefox, saves memory (recommended)"
+        echo ""
+    } >&2
     local choice
-    read -r -p "Enter choice [1-3]: " choice
+    read -r -p "Enter choice [1-2] (or q to cancel): " choice
     case "$choice" in
         1|a|A) printf 'firefox\n' ;;
         2|b|B) printf 'curl\n' ;;
@@ -115,12 +130,37 @@ choose_mode_terminal() {
 }
 
 if [[ -z "$SELECTED_MODE" ]]; then
+    gui_attempted=false
+    gui_rc=0
+
     if [[ "$FORCE_TERMINAL" == false ]] \
         && command -v zenity >/dev/null 2>&1 \
         && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
-        SELECTED_MODE="$(choose_mode_gui || true)"
-    else
-        SELECTED_MODE="$(choose_mode_terminal || true)"
+        gui_attempted=true
+        SELECTED_MODE="$(choose_mode_gui 2>/dev/null)" || gui_rc=$?
+    fi
+
+    # Only treat exit 1 / 5 (Cancel or closed dialog) as explicit cancel;
+    # if GUI failed (rc >= 2) or wasn't available, fall back to terminal chooser.
+    if [[ "$gui_attempted" == false || ( "$gui_rc" -ne 0 && "$gui_rc" -ne 1 && "$gui_rc" -ne 5 ) ]]; then
+        term_rc=0
+        SELECTED_MODE="$(choose_mode_terminal)" || term_rc=$?
+        if [[ "$term_rc" -eq 2 && -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+            # Launched without a terminal (e.g., double-clicked in file manager without zenity)
+            for term_bin in gnome-terminal kgx konsole xfce4-terminal terminator xterm; do
+                if command -v "$term_bin" >/dev/null 2>&1; then
+                    case "$term_bin" in
+                        gnome-terminal) exec "$term_bin" -- "$SCRIPT_DIR/click_me.sh" --terminal ;;
+                        *) exec "$term_bin" -e "$SCRIPT_DIR/click_me.sh --terminal" ;;
+                    esac
+                fi
+            done
+            if command -v notify-send >/dev/null 2>&1; then
+                notify-send -u critical "Internet Checker" "Run $SCRIPT_DIR/click_me.sh from a terminal (zenity not installed)." >/dev/null 2>&1 || true
+            fi
+            echo "Error: No GUI dialog (zenity) or interactive terminal available." >&2
+            exit 1
+        fi
     fi
 fi
 
@@ -175,13 +215,23 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -RF "$SCRIPT_DIR" "$systemd_user_dir" >/dev/null 2>&1 || true
+    fi
+
     systemctl --user daemon-reload
     systemctl --user enable --now internet-checker.timer
-    systemctl --user start internet-checker.service
+    if ! systemctl --user start internet-checker.service; then
+        echo "Warning: internet-checker.service reported an error. Recent logs:" >&2
+        journalctl --user -u internet-checker.service -n 10 --no-pager >&2 || true
+        "$CHECK_SCRIPT" || true
+    fi
 
     echo "Selected: $MODE_LABEL"
     echo "Systemd user timer enabled and started (interval: $TIMER_SEC)."
-    systemctl --user list-timers internet-checker.timer --no-pager
+    systemctl --user list-timers internet-checker.timer --no-pager 2>/dev/null \
+        || systemctl --user list-timers --no-pager 2>/dev/null \
+        || true
 }
 
 setup_cron_fallback() {
@@ -200,17 +250,17 @@ setup_cron_fallback() {
 }
 
 if [[ "$SELECTED_MODE" == "firefox" ]] && command -v firefox >/dev/null 2>&1; then
-    if ! pgrep -u "$(id -u)" -x firefox >/dev/null 2>&1; then
+    if ! is_firefox_running; then
         echo "Firefox is not running; starting Firefox..."
         nohup setsid firefox >/dev/null 2>&1 < /dev/null &
         for _ in {1..20}; do
-            pgrep -u "$(id -u)" -x firefox >/dev/null 2>&1 && break
+            is_firefox_running && break
             sleep 0.5
         done
     fi
 fi
 
-if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     setup_systemd_timer
 elif command -v crontab >/dev/null 2>&1; then
     setup_cron_fallback
@@ -221,7 +271,11 @@ fi
 
 echo ""
 echo "Latest log entry:"
-tail -n 1 "$LOG_FILE"
+if [[ -f "$LOG_FILE" ]]; then
+    tail -n 1 "$LOG_FILE"
+else
+    echo "(no log entries yet)"
+fi
 
 if command -v notify-send >/dev/null 2>&1; then
     notify-send "Internet Checker Active" "$MODE_LABEL (interval: $TIMER_SEC)" >/dev/null 2>&1 || true
