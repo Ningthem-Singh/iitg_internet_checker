@@ -24,7 +24,33 @@ if [[ -f "$MODE_FILE" ]]; then
     esac
 fi
 
+LOG_PRUNED=0
+
+prune_old_logs() {
+    [[ -f "$LOG_FILE" ]] || return 0
+    local cutoff tmp_log
+    cutoff="$(date -d '30 days ago' '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
+    [[ -n "$cutoff" ]] || return 0
+
+    tmp_log="$(mktemp "$SCRIPT_DIR/.internet_check.log.XXXXXX")"
+    if awk -v cutoff="$cutoff" '
+        /^\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\]/ {
+            ts = substr($0, 2, 19)
+            keep = (ts >= cutoff)
+        }
+        keep
+    ' "$LOG_FILE" > "$tmp_log"; then
+        mv -f "$tmp_log" "$LOG_FILE"
+    else
+        rm -f "$tmp_log"
+    fi
+}
+
 log_msg() {
+    if [[ "$LOG_PRUNED" == "0" ]]; then
+        prune_old_logs
+        LOG_PRUNED=1
+    fi
     printf '[%s] %s\n' "$TIMESTAMP" "$1" >> "$LOG_FILE"
 }
 
